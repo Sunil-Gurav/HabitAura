@@ -83,15 +83,23 @@ const Auth = () => {
       
       // More specific error messages
       if (error.code === 'ECONNREFUSED') {
-        alert('Cannot connect to server. Please make sure the backend server is running on port 5000.')
+        alert('Cannot connect to server. Please make sure the backend server is running.')
       } else if (error.response?.status === 400) {
-        alert(error.response.data.message || 'Invalid input data')
+        const errorData = error.response.data
+        
+        // Show validation errors if available
+        if (errorData.errors && Array.isArray(errorData.errors)) {
+          const errorMessages = errorData.errors.map(err => err.msg).join('\n')
+          alert(`Validation Error:\n\n${errorMessages}`)
+        } else {
+          alert(errorData.message || 'Invalid input data')
+        }
       } else if (error.response?.status === 500) {
         const errorMsg = error.response?.data?.message || 'Server error. Please try again later.'
         alert(`Server Error: ${errorMsg}`)
         console.error('500 Error details:', error.response?.data)
       } else {
-        alert(error.response?.data?.message || 'Registration failed. Please check if the server is running.')
+        alert(error.response?.data?.message || 'Registration failed. Please try again.')
       }
       return false
     } finally {

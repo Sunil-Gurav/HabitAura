@@ -12,6 +12,7 @@ patterns = [
 
 for pattern, replacement in patterns:
     content = re.sub(pattern, replacement, content)
+    
 
 # Write back
 with open('frontend/src/components/Dashboard.jsx', 'w', encoding='utf-8') as f:
