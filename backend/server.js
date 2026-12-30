@@ -4,6 +4,7 @@ const cors = require('cors')
 const bcrypt = require('bcryptjs')
 const jwt = require('jsonwebtoken')
 const nodemailer = require('nodemailer')
+const cron = require('node-cron')
 const { body, validationResult } = require('express-validator')
 const connectDB = require('./db')
 require('dotenv').config()
@@ -256,13 +257,15 @@ const habitSchema = new mongoose.Schema({
   timestamps: true
 })
 
-// Calculate streak method with detailed status
+// Calculate streak method with 12-hour grace period
 habitSchema.methods.calculateStreak = function() {
   if (!this.completions || this.completions.length === 0) {
     this.streak = 0
     this.streakStatus = {
       current: 0,
       isBroken: false,
+      isInGracePeriod: false,
+      gracePeriodEndsAt: null,
       lastCompleted: null,
       message: 'Start your streak by completing this habit today!'
     }
@@ -278,17 +281,25 @@ habitSchema.methods.calculateStreak = function() {
   const uniqueDates = [...new Set(sortedCompletions)]
 
   let streak = 0
-  const today = new Date().toDateString()
-  const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toDateString()
+  const now = new Date()
+  const today = new Date(now).toDateString()
+  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000).toDateString()
   const lastCompletedDate = uniqueDates[0]
   const lastCompleted = new Date(lastCompletedDate)
-  const daysSinceLastCompletion = Math.floor((new Date() - lastCompleted) / (1000 * 60 * 60 * 24))
+  
+  // Calculate hours since last completion
+  const hoursSinceLastCompletion = Math.floor((now - lastCompleted) / (1000 * 60 * 60))
+  const daysSinceLastCompletion = Math.floor(hoursSinceLastCompletion / 24)
 
   let streakStatus = {
     current: 0,
     isBroken: false,
+    isInGracePeriod: false,
+    gracePeriodEndsAt: null,
+    hoursRemaining: 0,
     lastCompleted: lastCompletedDate,
     daysSinceLastCompletion,
+    hoursSinceLastCompletion,
     message: ''
   }
 
@@ -311,6 +322,7 @@ habitSchema.methods.calculateStreak = function() {
 
     streakStatus.current = streak
     streakStatus.isBroken = false
+    streakStatus.isInGracePeriod = false
     
     if (uniqueDates[0] === today) {
       streakStatus.message = `Great! You're on a ${streak} day streak! Keep it up! 🔥`
@@ -318,14 +330,38 @@ habitSchema.methods.calculateStreak = function() {
       streakStatus.message = `You have a ${streak} day streak! Complete today to continue! 💪`
     }
   } else {
-    // Streak is broken
-    streakStatus.current = 0
-    streakStatus.isBroken = true
+    // Check if within 12-hour grace period (36 hours total from last completion)
+    // 24 hours (yesterday) + 12 hours grace period = 36 hours
+    const gracePeriodHours = 36
     
-    if (daysSinceLastCompletion === 1) {
-      streakStatus.message = `Streak ended! You missed yesterday. Your previous streak was ${this.streak} days. Start fresh today! 🌟`
-    } else if (daysSinceLastCompletion > 1) {
-      streakStatus.message = `Streak ended ${daysSinceLastCompletion} days ago due to inactivity. Your previous streak was ${this.streak} days. Time to rebuild! 💪`
+    if (hoursSinceLastCompletion <= gracePeriodHours) {
+      // Still in grace period - streak not broken yet!
+      streak = this.streak || 0 // Keep current streak
+      
+      const hoursRemaining = gracePeriodHours - hoursSinceLastCompletion
+      const gracePeriodEndsAt = new Date(lastCompleted.getTime() + (gracePeriodHours * 60 * 60 * 1000))
+      
+      streakStatus.current = streak
+      streakStatus.isBroken = false
+      streakStatus.isInGracePeriod = true
+      streakStatus.gracePeriodEndsAt = gracePeriodEndsAt.toISOString()
+      streakStatus.hoursRemaining = hoursRemaining
+      streakStatus.message = `⚠️ Warning! Your ${streak} day streak is at risk! Complete your habit within ${Math.ceil(hoursRemaining)} hours to save it! 🚨`
+    } else {
+      // Grace period expired - streak is broken
+      streakStatus.current = 0
+      streakStatus.isBroken = true
+      streakStatus.isInGracePeriod = false
+      
+      if (daysSinceLastCompletion === 1) {
+        streakStatus.message = `Streak ended! You missed the 12-hour grace period. Your previous streak was ${this.streak} days. Start fresh today! 🌟`
+      } else if (daysSinceLastCompletion > 1) {
+        streakStatus.message = `Streak ended ${daysSinceLastCompletion} days ago. Your previous streak was ${this.streak} days. Time to rebuild! 💪`
+      }
+      
+      // Store the broken streak value
+      this.lastStreakValue = this.streak
+      streak = 0
     }
   }
 
@@ -339,8 +375,12 @@ habitSchema.add({
   streakStatus: {
     current: { type: Number, default: 0 },
     isBroken: { type: Boolean, default: false },
+    isInGracePeriod: { type: Boolean, default: false },
+    gracePeriodEndsAt: { type: String },
+    hoursRemaining: { type: Number, default: 0 },
     lastCompleted: { type: String },
     daysSinceLastCompletion: { type: Number, default: 0 },
+    hoursSinceLastCompletion: { type: Number, default: 0 },
     message: { type: String, default: '' }
   },
   lastStreakValue: { type: Number, default: 0 } // Store previous streak before it breaks
@@ -383,8 +423,9 @@ const goalSchema = new mongoose.Schema({
   },
   unit: {
     type: String,
-    required: [true, 'Unit is required'],
+    required: false,
     trim: true,
+    default: '',
     maxlength: [20, 'Unit cannot exceed 20 characters']
   },
   targetDate: {
@@ -889,6 +930,59 @@ const sendResetOTPEmail = async (email, otp) => {
   }
 }
 
+// Send Habit Reminder Email
+const sendReminderEmail = async (email, habitName, reminderTime) => {
+  console.log('Sending habit reminder email to:', email)
+  
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: email,
+    subject: `HabitSpark - Reminder: ${habitName}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; background: linear-gradient(135deg, #081b29 0%, #0a1a2e 100%); color: white; border-radius: 10px;">
+        <div style="text-align: center; margin-bottom: 30px;">
+          <h1 style="color: #0ef; margin: 0; font-size: 2.5rem; text-shadow: 0 0 20px rgba(14, 239, 255, 0.5);">HabitSpark</h1>
+          <p style="color: #fff; margin: 10px 0; opacity: 0.9;">Build a Better Habit, Build a Better Life</p>
+        </div>
+        
+        <div style="background: rgba(255, 255, 255, 0.1); padding: 30px; border-radius: 15px; border: 1px solid rgba(14, 239, 255, 0.3);">
+          <h2 style="color: #0ef; text-align: center; margin-bottom: 20px;">⏰ Habit Reminder</h2>
+          <p style="color: #fff; line-height: 1.6; margin-bottom: 25px; text-align: center; font-size: 1.1rem;">
+            It's time to complete your habit:
+          </p>
+          
+          <div style="text-align: center; margin: 30px 0;">
+            <div style="display: inline-block; background: linear-gradient(45deg, #0ef, #00d4ff); padding: 20px 40px; border-radius: 10px; font-size: 1.5rem; font-weight: bold; color: #081b29;">
+              ${habitName}
+            </div>
+          </div>
+          
+          <p style="color: #fff; line-height: 1.6; text-align: center;">
+            Reminder Time: <strong style="color: #0ef;">${reminderTime}</strong>
+          </p>
+          
+          <p style="color: #fff; line-height: 1.6; margin-top: 25px; text-align: center;">
+            Keep up the great work! Every day counts towards building a better you. 💪
+          </p>
+        </div>
+        
+        <div style="text-align: center; margin-top: 30px;">
+          <p style="color: #aaa; font-size: 0.8rem;">© 2024 HabitSpark. All rights reserved.</p>
+        </div>
+      </div>
+    `
+  }
+
+  try {
+    await transporter.sendMail(mailOptions)
+    console.log('Reminder email sent successfully to:', email)
+    return { success: true }
+  } catch (error) {
+    console.error('Reminder email sending error:', error)
+    return { success: false, error: error.message }
+  }
+}
+
 // Auth middleware
 const auth = async (req, res, next) => {
   try {
@@ -1185,22 +1279,27 @@ app.get('/api/rewards/points', auth, async (req, res) => {
 // Get user's journal entries
 app.get('/api/journal', auth, async (req, res) => {
   try {
+    console.log('📖 Fetching journal entries for user:', req.user._id, req.user.username)
     const { page = 1, limit = 10, mood, tag, startDate, endDate } = req.query
     
     const filter = { user: req.user._id, isActive: true }
+    console.log('🔍 Base filter:', filter)
     
-    if (mood && mood !== 'all') {
+    if (mood) {
       filter.mood = mood
+      console.log('🎭 Mood filter added:', mood)
     }
     
     if (tag) {
       filter.tags = { $in: [tag] }
+      console.log('🏷️ Tag filter added:', tag)
     }
     
     if (startDate || endDate) {
       filter.createdAt = {}
       if (startDate) filter.createdAt.$gte = new Date(startDate)
       if (endDate) filter.createdAt.$lte = new Date(endDate)
+      console.log('📅 Date filter added')
     }
 
     const skip = (parseInt(page) - 1) * parseInt(limit)
@@ -1213,6 +1312,8 @@ app.get('/api/journal', auth, async (req, res) => {
       .limit(parseInt(limit))
 
     const total = await JournalEntry.countDocuments(filter)
+    
+    console.log(`✅ Found ${entries.length} entries out of ${total} total for user ${req.user.username}`)
 
     res.json({ 
       entries,
@@ -1223,7 +1324,7 @@ app.get('/api/journal', auth, async (req, res) => {
       }
     })
   } catch (error) {
-    console.error('Get journal entries error:', error)
+    console.error('❌ Get journal entries error:', error)
     res.status(500).json({ message: 'Server error while fetching journal entries' })
   }
 })
@@ -1264,8 +1365,11 @@ app.post('/api/journal', [
     .withMessage('Tomorrow goals must be an array')
 ], async (req, res) => {
   try {
+    console.log('📝 Creating journal entry for user:', req.user._id, req.user.username)
+    
     const errors = validationResult(req)
     if (!errors.isEmpty()) {
+      console.log('❌ Validation errors:', errors.array())
       return res.status(400).json({
         message: 'Validation failed',
         errors: errors.array()
@@ -1286,6 +1390,8 @@ app.post('/api/journal', [
       isPrivate 
     } = req.body
 
+    console.log('📋 Journal data:', { title, mood, contentLength: content?.length })
+
     const journalEntry = new JournalEntry({
       title,
       content,
@@ -1302,6 +1408,8 @@ app.post('/api/journal', [
     })
 
     await journalEntry.save()
+    console.log('✅ Journal entry saved with ID:', journalEntry._id, 'for user:', req.user.username)
+    
     await journalEntry.populate('habitReflections.habit', 'name category')
     await journalEntry.populate('goalReflections.goal', 'title category')
 
@@ -1318,13 +1426,15 @@ app.post('/api/journal', [
       'manual'
     )
     
+    console.log('🎁 Awarded 10 points to user:', req.user.username)
+    
     res.status(201).json({
       message: 'Journal entry created successfully',
       entry: journalEntry,
       pointsEarned: 10
     })
   } catch (error) {
-    console.error('Create journal entry error:', error)
+    console.error('❌ Create journal entry error:', error)
     res.status(500).json({ message: 'Server error while creating journal entry' })
   }
 })
@@ -1431,97 +1541,447 @@ app.delete('/api/journal/:id', auth, async (req, res) => {
 // Get journal analytics
 app.get('/api/journal/analytics', auth, async (req, res) => {
   try {
+    console.log('📊 Calculating journal analytics for user:', req.user.username)
     const userId = req.user._id
-    const thirtyDaysAgo = new Date()
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30)
 
-    const entries = await JournalEntry.find({ 
+    // Get all entries (not just last 30 days for accurate totals)
+    const allEntries = await JournalEntry.find({ 
       user: userId, 
-      isActive: true,
-      createdAt: { $gte: thirtyDaysAgo }
-    })
+      isActive: true
+    }).sort({ createdAt: -1 })
 
     const analytics = {
-      totalEntries: entries.length,
-      averageMood: 0,
-      moodDistribution: {
-        excellent: 0,
-        good: 0,
-        neutral: 0,
-        bad: 0,
-        terrible: 0
-      },
-      topTags: [],
+      totalEntries: allEntries.length,
       writingStreak: 0,
+      streakStatus: {
+        current: 0,
+        isBroken: false,
+        isInGracePeriod: false,
+        hoursRemaining: 0,
+        lastEntryDate: null,
+        message: ''
+      },
+      totalWords: 0,
+      gratitudeCount: 0,
       entriesThisWeek: 0,
-      averageContentLength: 0
+      entriesThisMonth: 0
     }
 
-    if (entries.length > 0) {
-      // Mood distribution and average
-      const moodValues = { terrible: 1, bad: 2, neutral: 3, good: 4, excellent: 5 }
-      let totalMoodValue = 0
+    if (allEntries.length > 0) {
+      // Calculate total words written
+      analytics.totalWords = allEntries.reduce((sum, entry) => {
+        const wordCount = entry.content.trim().split(/\s+/).filter(word => word.length > 0).length
+        return sum + wordCount
+      }, 0)
 
-      entries.forEach(entry => {
-        analytics.moodDistribution[entry.mood]++
-        totalMoodValue += moodValues[entry.mood]
-      })
+      // Calculate total gratitude items
+      analytics.gratitudeCount = allEntries.reduce((sum, entry) => {
+        if (entry.gratitude && Array.isArray(entry.gratitude)) {
+          const validGratitude = entry.gratitude.filter(item => item && item.trim().length > 0)
+          return sum + validGratitude.length
+        }
+        return sum
+      }, 0)
 
-      analytics.averageMood = Math.round((totalMoodValue / entries.length) * 100) / 100
-
-      // Top tags
-      const tagCounts = {}
-      entries.forEach(entry => {
-        entry.tags.forEach(tag => {
-          tagCounts[tag] = (tagCounts[tag] || 0) + 1
-        })
-      })
-
-      analytics.topTags = Object.entries(tagCounts)
-        .sort(([,a], [,b]) => b - a)
-        .slice(0, 10)
-        .map(([tag, count]) => ({ tag, count }))
-
-      // Entries this week
-      const oneWeekAgo = new Date()
-      oneWeekAgo.setDate(oneWeekAgo.getDate() - 7)
-      analytics.entriesThisWeek = entries.filter(entry => 
-        new Date(entry.createdAt) >= oneWeekAgo
-      ).length
-
-      // Average content length
-      const totalLength = entries.reduce((sum, entry) => sum + entry.content.length, 0)
-      analytics.averageContentLength = Math.round(totalLength / entries.length)
-
-      // Calculate writing streak
-      const sortedEntries = entries.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+      // Calculate writing streak with 12-hour grace period
+      const now = new Date()
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+      const yesterday = new Date(today)
+      yesterday.setDate(yesterday.getDate() - 1)
+      
+      // Get unique dates (one entry per day counts)
+      const uniqueDates = [...new Set(allEntries.map(entry => {
+        const date = new Date(entry.createdAt)
+        return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+      }))].sort((a, b) => b - a).map(timestamp => new Date(timestamp))
+      
+      const lastEntryDate = new Date(allEntries[0].createdAt)
+      const lastEntryDay = new Date(lastEntryDate.getFullYear(), lastEntryDate.getMonth(), lastEntryDate.getDate())
+      const hoursSinceLastEntry = Math.floor((now - lastEntryDate) / (1000 * 60 * 60))
+      
+      console.log('📅 Last entry:', lastEntryDate.toISOString())
+      console.log('⏰ Hours since last entry:', hoursSinceLastEntry)
+      
       let streak = 0
-      let currentDate = new Date()
-      currentDate.setHours(0, 0, 0, 0)
-
-      for (let entry of sortedEntries) {
-        const entryDate = new Date(entry.createdAt)
-        entryDate.setHours(0, 0, 0, 0)
+      let streakStatus = {
+        current: 0,
+        isBroken: false,
+        isInGracePeriod: false,
+        hoursRemaining: 0,
+        lastEntryDate: lastEntryDate.toISOString(),
+        message: ''
+      }
+      
+      // Check if last entry was today or yesterday
+      if (lastEntryDay.getTime() === today.getTime()) {
+        // Entry today - streak is active
+        streak = 1
+        let checkDate = new Date(yesterday)
         
-        if (entryDate.getTime() === currentDate.getTime()) {
-          streak++
-          currentDate.setDate(currentDate.getDate() - 1)
-        } else if (entryDate.getTime() === currentDate.getTime() + 24 * 60 * 60 * 1000) {
-          // Entry from yesterday, continue streak
-          streak++
-          currentDate.setDate(currentDate.getDate() - 1)
+        for (let i = 1; i < uniqueDates.length; i++) {
+          if (uniqueDates[i].getTime() === checkDate.getTime()) {
+            streak++
+            checkDate.setDate(checkDate.getDate() - 1)
+          } else {
+            break
+          }
+        }
+        
+        streakStatus.current = streak
+        streakStatus.isBroken = false
+        streakStatus.isInGracePeriod = false
+        streakStatus.message = `🔥 Great! You're on a ${streak} day writing streak! Keep it up!`
+        
+        console.log('✅ Active streak:', streak, 'days')
+        
+      } else if (lastEntryDay.getTime() === yesterday.getTime()) {
+        // Entry yesterday - need to write today
+        // Calculate streak from yesterday
+        streak = 1
+        let checkDate = new Date(yesterday)
+        checkDate.setDate(checkDate.getDate() - 1)
+        
+        for (let i = 1; i < uniqueDates.length; i++) {
+          if (uniqueDates[i].getTime() === checkDate.getTime()) {
+            streak++
+            checkDate.setDate(checkDate.getDate() - 1)
+          } else {
+            break
+          }
+        }
+        
+        streakStatus.current = streak
+        streakStatus.isBroken = false
+        streakStatus.isInGracePeriod = false
+        streakStatus.message = `💪 You have a ${streak} day streak! Write today to continue!`
+        
+        console.log('⚠️ Streak at risk:', streak, 'days - need to write today')
+        
+      } else {
+        // Last entry was before yesterday
+        // Check if within 12-hour grace period (36 hours total from last entry)
+        const gracePeriodHours = 36 // 24 hours (yesterday) + 12 hours grace
+        
+        if (hoursSinceLastEntry <= gracePeriodHours) {
+          // Still in grace period - streak not broken yet!
+          // Calculate what the streak was
+          streak = 1
+          let checkDate = new Date(lastEntryDay)
+          checkDate.setDate(checkDate.getDate() - 1)
+          
+          for (let i = 1; i < uniqueDates.length; i++) {
+            if (uniqueDates[i].getTime() === checkDate.getTime()) {
+              streak++
+              checkDate.setDate(checkDate.getDate() - 1)
+            } else {
+              break
+            }
+          }
+          
+          const hoursRemaining = gracePeriodHours - hoursSinceLastEntry
+          
+          streakStatus.current = streak
+          streakStatus.isBroken = false
+          streakStatus.isInGracePeriod = true
+          streakStatus.hoursRemaining = hoursRemaining
+          streakStatus.message = `⚠️ Warning! Your ${streak} day streak is at risk! Write within ${Math.ceil(hoursRemaining)} hours to save it! 🚨`
+          
+          console.log('🚨 Grace period active:', hoursRemaining, 'hours remaining')
+          
         } else {
-          break
+          // Grace period expired - streak is broken
+          streakStatus.current = 0
+          streakStatus.isBroken = true
+          streakStatus.isInGracePeriod = false
+          streakStatus.hoursRemaining = 0
+          
+          // Calculate what the streak was before it broke
+          let previousStreak = 1
+          let checkDate = new Date(lastEntryDay)
+          checkDate.setDate(checkDate.getDate() - 1)
+          
+          for (let i = 1; i < uniqueDates.length; i++) {
+            if (uniqueDates[i].getTime() === checkDate.getTime()) {
+              previousStreak++
+              checkDate.setDate(checkDate.getDate() - 1)
+            } else {
+              break
+            }
+          }
+          
+          const daysSinceLastEntry = Math.floor(hoursSinceLastEntry / 24)
+          streakStatus.message = `Streak ended ${daysSinceLastEntry} days ago. Your previous streak was ${previousStreak} days. Time to rebuild! 💪`
+          
+          console.log('❌ Streak broken. Previous streak was:', previousStreak, 'days')
+          
+          streak = 0
         }
       }
 
       analytics.writingStreak = streak
+      analytics.streakStatus = streakStatus
+
+      // Entries this week
+      const oneWeekAgo = new Date()
+      oneWeekAgo.setDate(oneWeekAgo.getDate() - 7)
+      analytics.entriesThisWeek = allEntries.filter(entry => 
+        new Date(entry.createdAt) >= oneWeekAgo
+      ).length
+
+      // Entries this month
+      const oneMonthAgo = new Date()
+      oneMonthAgo.setDate(oneMonthAgo.getDate() - 30)
+      analytics.entriesThisMonth = allEntries.filter(entry => 
+        new Date(entry.createdAt) >= oneMonthAgo
+      ).length
+    } else {
+      analytics.streakStatus.message = 'Start your writing journey today! 📝'
     }
+
+    console.log('📊 Analytics calculated:', {
+      streak: analytics.writingStreak,
+      status: analytics.streakStatus.message
+    })
 
     res.json(analytics)
   } catch (error) {
-    console.error('Get journal analytics error:', error)
+    console.error('❌ Get journal analytics error:', error)
     res.status(500).json({ message: 'Server error while fetching journal analytics' })
+  }
+})
+
+// ==================== PROFILE ROUTES ====================
+
+// Get user profile
+app.get('/api/profile', auth, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id).select('-password')
+    
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' })
+    }
+
+    const profile = {
+      username: user.username,
+      email: user.email,
+      firstName: user.firstName || '',
+      lastName: user.lastName || '',
+      bio: user.bio || '',
+      avatar: user.avatar || '',
+      phone: user.phone || '',
+      location: user.location || '',
+      website: user.website || '',
+      birthDate: user.birthDate || '',
+      settings: user.settings,
+      createdAt: user.createdAt
+    }
+
+    res.json({ profile })
+  } catch (error) {
+    console.error('Get profile error:', error)
+    res.status(500).json({ message: 'Server error while fetching profile' })
+  }
+})
+
+// Update user profile
+app.put('/api/profile', [
+  auth,
+  body('username')
+    .optional()
+    .trim()
+    .isLength({ min: 3, max: 30 })
+    .withMessage('Username must be between 3 and 30 characters'),
+  body('email')
+    .optional()
+    .isEmail()
+    .withMessage('Please enter a valid email'),
+  body('firstName')
+    .optional()
+    .trim()
+    .isLength({ max: 50 })
+    .withMessage('First name cannot exceed 50 characters'),
+  body('lastName')
+    .optional()
+    .trim()
+    .isLength({ max: 50 })
+    .withMessage('Last name cannot exceed 50 characters'),
+  body('bio')
+    .optional()
+    .trim()
+    .isLength({ max: 500 })
+    .withMessage('Bio cannot exceed 500 characters'),
+  body('phone')
+    .optional()
+    .trim(),
+  body('location')
+    .optional()
+    .trim()
+    .isLength({ max: 100 })
+    .withMessage('Location cannot exceed 100 characters'),
+  body('website')
+    .optional()
+    .trim()
+    .isURL()
+    .withMessage('Please enter a valid URL'),
+  body('avatar')
+    .optional()
+    .trim()
+], async (req, res) => {
+  try {
+    const errors = validationResult(req)
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        message: 'Validation failed',
+        errors: errors.array()
+      })
+    }
+
+    const { username, email, firstName, lastName, bio, avatar, phone, location, website, birthDate } = req.body
+
+    const user = await User.findById(req.user._id)
+    
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' })
+    }
+
+    // Check if username or email already exists (if changed)
+    if (username && username !== user.username) {
+      const existingUser = await User.findOne({ username })
+      if (existingUser) {
+        return res.status(400).json({ message: 'Username already taken' })
+      }
+      user.username = username
+    }
+
+    if (email && email !== user.email) {
+      const existingUser = await User.findOne({ email })
+      if (existingUser) {
+        return res.status(400).json({ message: 'Email already in use' })
+      }
+      user.email = email
+    }
+
+    // Update profile fields
+    if (firstName !== undefined) user.firstName = firstName
+    if (lastName !== undefined) user.lastName = lastName
+    if (bio !== undefined) user.bio = bio
+    if (avatar !== undefined) user.avatar = avatar
+    if (phone !== undefined) user.phone = phone
+    if (location !== undefined) user.location = location
+    if (website !== undefined) user.website = website
+    if (birthDate !== undefined) user.birthDate = birthDate
+
+    await user.save()
+
+    const profile = {
+      username: user.username,
+      email: user.email,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      bio: user.bio,
+      avatar: user.avatar,
+      phone: user.phone,
+      location: user.location,
+      website: user.website,
+      birthDate: user.birthDate
+    }
+
+    res.json({ 
+      message: 'Profile updated successfully',
+      profile 
+    })
+  } catch (error) {
+    console.error('Update profile error:', error)
+    res.status(500).json({ message: 'Server error while updating profile' })
+  }
+})
+
+// Change password
+app.put('/api/profile/password', [
+  auth,
+  body('currentPassword')
+    .notEmpty()
+    .withMessage('Current password is required'),
+  body('newPassword')
+    .isLength({ min: 6 })
+    .withMessage('New password must be at least 6 characters long')
+], async (req, res) => {
+  try {
+    const errors = validationResult(req)
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        message: 'Validation failed',
+        errors: errors.array()
+      })
+    }
+
+    const { currentPassword, newPassword } = req.body
+
+    const user = await User.findById(req.user._id)
+    
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' })
+    }
+
+    // Verify current password
+    const isMatch = await user.comparePassword(currentPassword)
+    if (!isMatch) {
+      return res.status(400).json({ message: 'Current password is incorrect' })
+    }
+
+    // Update password
+    user.password = newPassword
+    await user.save()
+
+    res.json({ message: 'Password changed successfully' })
+  } catch (error) {
+    console.error('Change password error:', error)
+    res.status(500).json({ message: 'Server error while changing password' })
+  }
+})
+
+// Delete account
+app.delete('/api/profile', [
+  auth,
+  body('password')
+    .notEmpty()
+    .withMessage('Password is required to delete account')
+], async (req, res) => {
+  try {
+    const errors = validationResult(req)
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        message: 'Validation failed',
+        errors: errors.array()
+      })
+    }
+
+    const { password } = req.body
+
+    const user = await User.findById(req.user._id)
+    
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' })
+    }
+
+    // Verify password
+    const isMatch = await user.comparePassword(password)
+    if (!isMatch) {
+      return res.status(400).json({ message: 'Incorrect password' })
+    }
+
+    // Delete all user data
+    await Habit.deleteMany({ user: req.user._id })
+    await Goal.deleteMany({ user: req.user._id })
+    await JournalEntry.deleteMany({ user: req.user._id })
+    await Reward.deleteMany({ user: req.user._id })
+    await UserPoints.deleteMany({ user: req.user._id })
+    await User.findByIdAndDelete(req.user._id)
+
+    res.json({ message: 'Account deleted successfully' })
+  } catch (error) {
+    console.error('Delete account error:', error)
+    res.status(500).json({ message: 'Server error while deleting account' })
   }
 })
 
@@ -1583,9 +2043,10 @@ app.post('/api/goals', [
     .isFloat({ min: 1 })
     .withMessage('Target value must be a number greater than 0'),
   body('unit')
+    .optional()
     .trim()
-    .isLength({ min: 1, max: 20 })
-    .withMessage('Unit must be between 1 and 20 characters'),
+    .isLength({ max: 20 })
+    .withMessage('Unit cannot exceed 20 characters'),
   body('targetDate')
     .isISO8601()
     .withMessage('Target date must be a valid date'),
@@ -1626,7 +2087,7 @@ app.post('/api/goals', [
       category: category || 'personal',
       priority: priority || 'medium',
       targetValue,
-      unit,
+      unit: unit || '',
       targetDate,
       relatedHabits: relatedHabits || [],
       milestones: milestones || [],
@@ -3286,6 +3747,45 @@ app.get('/api', (req, res) => {
 app.use('*', (req, res) => {
   res.status(404).json({ message: 'Route not found' })
 })
+
+// ==================== CRON JOBS ====================
+
+// Check and send habit reminders every minute
+if (!process.env.VERCEL) {
+  cron.schedule('* * * * *', async () => {
+    try {
+      const now = new Date()
+      const currentHour = now.getHours().toString().padStart(2, '0')
+      const currentMinute = now.getMinutes().toString().padStart(2, '0')
+      const currentTime = `${currentHour}:${currentMinute}`
+      
+      console.log(`[Cron] Checking reminders at ${currentTime}`)
+
+      // Find all habits with reminder time matching current time
+      const habitsToRemind = await Habit.find({
+        isActive: true,
+        reminderTime: { $exists: true, $ne: null, $ne: '' }
+      }).populate('user', 'email username settings')
+
+      for (const habit of habitsToRemind) {
+        // Check if habit reminder time matches current time (HH:MM format)
+        if (habit.reminderTime && habit.reminderTime.substring(0, 5) === currentTime) {
+          // Check if user has email notifications enabled
+          if (habit.user && habit.user.email && habit.user.settings?.notifications?.habitReminders !== false) {
+            console.log(`[Cron] Sending reminder for habit "${habit.name}" to ${habit.user.email}`)
+            
+            // Send reminder email
+            await sendReminderEmail(habit.user.email, habit.name, habit.reminderTime)
+          }
+        }
+      }
+    } catch (error) {
+      console.error('[Cron] Error checking reminders:', error)
+    }
+  })
+  
+  console.log('✅ Habit reminder cron job initialized (runs every minute)')
+}
 
 const PORT = process.env.PORT || 5000
 

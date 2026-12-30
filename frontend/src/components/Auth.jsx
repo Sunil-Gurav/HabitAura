@@ -5,6 +5,7 @@ import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import LoginForm from './LoginForm'
 import SignUp from './SignupForm'
+import Logo from './Logo'
 import logo from '../assets/logo.png'
 import logSvg from '../assets/log.svg'
 import registerSvg from '../assets/register.svg'
@@ -161,7 +162,25 @@ const Auth = () => {
     }
   }
   return (
-    <div className={`${clsName ? 'container sign-up-mode' : 'container'}`}>
+    <>
+      {/* Navigation */}
+      <nav className="navigation">
+        <div className="nav-container">
+          <div className="nav-content">
+            <Logo size="medium" showText={true} className="nav-brand" />
+            <ul className="nav-menu">
+              <li>
+                <a href="/" className="nav-link">HOME</a>
+              </li>
+              <li>
+                <a href="/about" className="nav-link">ABOUT US</a>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </nav>
+
+      <div className={`${clsName ? 'container sign-up-mode' : 'container'}`}>
       <div className='forms-container'>
         <div className='signin-signup'>
           <LoginForm loginForm={loginForm} isLoading={isLoading} logo={logo} />
@@ -217,6 +236,7 @@ const Auth = () => {
         </div>
       </div>
     </div>
+    </>
   )
 }
 

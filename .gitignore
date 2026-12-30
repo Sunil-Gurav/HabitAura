@@ -64,3 +64,27 @@ ENV/
 # Misc
 .vercel
 .netlify
+
+# Large media files
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# Compiled executables
+*.exe
+*.out
+*.app
+
+# Python scripts (if not needed)
+*.pyc
+
+# Backup files
+*_backup.*
+*.bak
+
+# Text files with sensitive info
+RENDER_BACKEND_URL.txt
+
+# Shell scripts (if contain sensitive data)
+# upload-to-github.sh
